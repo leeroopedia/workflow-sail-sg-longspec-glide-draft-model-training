@@ -1,0 +1,185 @@
+# Stage 3: Long Chain-of-Thought Adaptation
+# =============================================
+# Fine-tune the draft model on long chain-of-thought reasoning data.
+# Uses DeepSpeed ZeRO-3 with the LongCoT-specific collator.
+#
+# Prerequisites:
+#   - Completed Stage 2 checkpoint
+#   - QwQ-LongCoT-130K training data
+#
+# Usage:
+#   deepspeed --include localhost:0,1,2,3,4,5,6,7 \
+#     scripts/train.py -cp config/experiments -cn stage3_long_cot
+#
+# Key changes from Stage 2:
+#   - Dataset: long-data -> QwQ-LongCoT-130K
+#   - Collator: LongDataNoMaskSFTCollator -> LongCoTDataSFTCollator
+#   - Gradient accumulation: 8 -> 32
+
+defaults:
+  - deepspeed@ds_cfg: zero3_optim_offload
+  - _self_
+
+# ===== Data Paths =====
+data_path_prefix:
+model_path_prefix: "[Your Directory]/checkpoints/glide/checkpoint/experiments/"
+output_path_prefix: "[Your Directory]/checkpoints/glide/checkpoint/"
+
+train_file: "[Your Directory]/data/raw_data/QwQ-LongCoT-130K/train_data.jsonl"
+dev_file:
+test_file:
+
+# ===== Model =====
+torch_dtype:
+  _target_: src.utils.training_utils.return_torch_dtype
+  dtype: bfloat16
+
+eos_token: "<|endoftext|>"
+eos_token_id: 151643
+
+model:
+  _target_: models.qwen2_glide.Qwen2Glide.from_pretrained
+  gradient_checkpointing: False
+  attn_implementation: "flash_attention_2"
+  ignore_mismatched_sizes: True
+  torch_dtype: ${torch_dtype}
+  pad_token_id: ${eos_token_id}
+
+# Point to Stage 2 output checkpoint
+model_name: "qwq32b-slim6b.glide.stage2.longv2-32k-5e-6.s42/checkpoint-last"
+model_name_or_path: "${model_path_prefix}/${model_name}/"
+pretrain:
+draft_model_name_or_path:
+
+# ===== Data Pipeline =====
+read_tensor:
+  _target_: src.data.dataset.MultiMappingDataset
+  read_fn:
+    _target_: src.data.input_utils.jsonl_read_fn
+  aligner:
+    _target_: src.data.input_aligner.add_id_aligner
+    id_field: index
+  instruction: ""
+  index_field: index
+
+collator:
+  _target_: src.data.collators.LongCoTDataSFTCollator
+  tokenizer: ${tokenizer_init}
+  max_seq_length: 32768
+
+# ===== Tokenizer =====
+tokenizer_init:
+  _target_: transformers.AutoTokenizer.from_pretrained
+  pretrained_model_name_or_path: ${model_name_or_path}
+  padding_side: right
+
+# ===== Dataloader =====
+num_workers: 8
+prefetch_factor: 2
+dist_load_data_barrier: False
+
+# ===== Parallelism =====
+dp_size:
+tp_size: 1
+pp_size: 1
+
+# ===== Experiment Tracking =====
+wandb_project: long-glide
+exp_name: "qwq32b-slim6b.glide.stage3.longcot-5e-6.s${seed}"
+exp_notes:
+output_dir: "${output_path_prefix}/experiments/${exp_name}"
+
+# ===== Training Flags =====
+do_train: True
+evaluate_during_training: False
+do_eval: False
+eval_sub_path: "checkpoint-*"
+
+# ===== Hyperparameters =====
+per_gpu_train_batch_size: 1
+per_gpu_eval_batch_size: 2
+learning_rate: 5e-6
+gradient_accumulation_steps: 32
+weight_decay: 0.1
+adam_epsilon: 1e-6
+adam_betas: "(0.9, 0.98)"
+total_dataset_len: -1
+max_grad_norm: 1.0
+num_train_epochs: 1
+max_steps: 0
+warmup_proportion: 0.1
+warmup_steps: 0
+
+# ===== Checkpointing =====
+logging_steps: 1
+save_ds_state: True
+save_steps: 200
+save_best: False
+eval_steps: 200
+ddp_eval: True
+resume: latest
+
+# ===== Misc =====
+no_cuda: False
+seed: 42
+local_rank: -1
+fp16: True
+fp16_opt_level: O1
+fp16_bfloat16: True
+extended_vocab:
+optimizer:
+use_nvlamb:
+bit_training:
+
+# ===== Prediction =====
+prediction_cfg:
+  metric: "loss"
+  measure: -1
+  best_checkpoint:
+  best_result:
+eval_forward_fn:
+  _target_: src.training.evaluator.DefaultForwardFn
+post_process:
+  _target_: src.training.evaluator.SFTLossOnlyPostProcessor
+
+# ===== Logging =====
+summary_helper:
+  _target_: src.utils.logging_utils.WandbWriter
+  batch_index_or_keys:
+  outputs_index_or_keys:
+    "train/loss": loss
+    "train/large_loss": llm_loss
+
+# ===== DeepSpeed =====
+ds_cfg:
+  train_micro_batch_size_per_gpu: ${per_gpu_train_batch_size}
+  gradient_accumulation_steps: ${gradient_accumulation_steps}
+  optimizer:
+    type: AdamW
+    params:
+      lr: ${learning_rate}
+      betas: [0.9, 0.95]
+      weight_decay: ${weight_decay}
+  steps_per_print: 1
+  bf16:
+    enabled: False
+  fp16:
+    enabled: True
+    auto_cast: False
+    loss_scale: 0
+    initial_scale_power: 16
+    loss_scale_window: 1000
+    hysteresis: 2
+    consecutive_hysteresis: False
+    min_loss_scale: 1
+  zero_optimization:
+    offload_optimizer:
+      device: cpu
+      pin_memory: True
+
+# ===== Temporary (set at runtime) =====
+n_gpu:
+device:
+train_batch_size:
+eval_batch_size:
+world_size:
